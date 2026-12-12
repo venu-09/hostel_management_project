@@ -1,0 +1,534 @@
+// HostelHub data model.
+// Conventions:
+//  * Every tenant-owned row carries organizationId; services always filter by it.
+//  * Money is stored as integer paise (Int). 1 rupee = 100 paise.
+//  * Invariants that must survive concurrency are enforced by the database:
+//    see the hand-written partial unique indexes in the `init` migration.
+
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum Role {
+  OWNER
+  MANAGER
+  ACCOUNTANT
+  MAINTENANCE
+  RESIDENT
+}
+
+enum PropertyType {
+  PG
+  HOSTEL
+  COLIVING
+}
+
+enum BedBlock {
+  NONE
+  MAINTENANCE
+}
+
+enum ResidentStatus {
+  PROSPECT
+  ACTIVE
+  NOTICE
+  CHECKED_OUT
+}
+
+enum StayStatus {
+  RESERVED
+  ACTIVE
+  ENDED
+  CANCELLED
+}
+
+enum InvoiceStatus {
+  ISSUED
+  PARTIAL
+  PAID
+  VOID
+}
+
+enum InvoiceLineKind {
+  RENT
+  EXTRA
+  LATE_FEE
+  OPENING_BALANCE
+  DISCOUNT
+}
+
+enum PaymentMethod {
+  CASH
+  UPI
+  BANK_TRANSFER
+  CARD
+  // Non-cash credits. Excluded from collection reports.
+  ADJUSTMENT
+  DEPOSIT_ADJUSTMENT
+}
+
+enum PaymentStatus {
+  CONFIRMED
+  REVERSED
+}
+
+enum DepositEntryType {
+  COLLECTED
+  APPLIED_TO_DUES
+  DEDUCTED
+  REFUNDED
+}
+
+enum SettlementStatus {
+  DRAFT
+  APPROVED
+  COMPLETED
+}
+
+enum TicketStatus {
+  OPEN
+  IN_PROGRESS
+  RESOLVED
+  CLOSED
+}
+
+enum TicketPriority {
+  LOW
+  MEDIUM
+  HIGH
+  URGENT
+}
+
+enum Audience {
+  EVERYONE
+  RESIDENTS
+  STAFF
+}
+
+model Organization {
+  id        String   @id @default(cuid())
+  name      String
+  createdAt DateTime @default(now())
+
+  users         User[]
+  properties    Property[]
+  residents     Resident[]
+  counters      Counter[]
+  auditLogs     AuditLog[]
+  invoices      Invoice[]
+  payments      Payment[]
+  expenses      Expense[]
+  tickets       Ticket[]
+  announcements Announcement[]
+  stays         Stay[]
+}
+
+model User {
+  id             String    @id @default(cuid())
+  organizationId String
+  name           String
+  email          String    @unique
+  passwordHash   String?
+  role           Role
+  isActive       Boolean   @default(true)
+  // Incremented to revoke every existing session of this user.
+  sessionVersion Int       @default(0)
+  residentId     String?   @unique
+  lastLoginAt    DateTime?
+  createdAt      DateTime  @default(now())
+
+  organization   Organization     @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  resident       Resident?        @relation(fields: [residentId], references: [id])
+  propertyAccess PropertyAccess[]
+  invites        Invite[]
+  assignedTickets Ticket[]        @relation("TicketAssignee")
+
+  @@index([organizationId])
+}
+
+// Property scope for non-owner staff. Owners implicitly see every property.
+model PropertyAccess {
+  userId     String
+  propertyId String
+
+  user     User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  property Property @relation(fields: [propertyId], references: [id], onDelete: Cascade)
+
+  @@id([userId, propertyId])
+}
+
+model Invite {
+  id        String    @id @default(cuid())
+  userId    String
+  tokenHash String    @unique
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+model Property {
+  id               String       @id @default(cuid())
+  organizationId   String
+  name             String
+  type             PropertyType
+  address          String
+  city             String
+  noticePeriodDays Int          @default(30)
+  // Day of month on which rent invoices fall due.
+  dueDay           Int          @default(5)
+  lateFeePaise     Int          @default(0)
+  archivedAt       DateTime?
+  createdAt        DateTime     @default(now())
+
+  organization  Organization     @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  rooms         Room[]
+  beds          Bed[]
+  access        PropertyAccess[]
+  residents     Resident[]
+  stays         Stay[]
+  invoices      Invoice[]
+  payments      Payment[]
+  expenses      Expense[]
+  tickets       Ticket[]
+  announcements Announcement[]
+
+  @@unique([organizationId, name])
+}
+
+model Room {
+  id             String   @id @default(cuid())
+  organizationId String
+  propertyId     String
+  number         String
+  floor          Int      @default(0)
+  roomType       String   @default("Shared")
+  createdAt      DateTime @default(now())
+
+  property Property @relation(fields: [propertyId], references: [id], onDelete: Cascade)
+  beds     Bed[]
+  tickets  Ticket[]
+
+  @@unique([propertyId, number])
+}
+
+model Bed {
+  id               String   @id @default(cuid())
+  organizationId   String
+  propertyId       String
+  roomId           String
+  label            String
+  monthlyRentPaise Int
+  block            BedBlock @default(NONE)
+  blockReason      String?
+  createdAt        DateTime @default(now())
+
+  property Property @relation(fields: [propertyId], references: [id], onDelete: Cascade)
+  room     Room     @relation(fields: [roomId], references: [id], onDelete: Cascade)
+  stays    Stay[]
+
+  @@unique([roomId, label])
+  @@index([propertyId])
+}
+
+model Resident {
+  id                    String         @id @default(cuid())
+  organizationId        String
+  propertyId            String
+  fullName              String
+  phone                 String
+  email                 String?
+  // Data minimisation: only the document type and last four characters are stored.
+  idType                String?
+  idLast4               String?
+  emergencyContactName  String?
+  emergencyContactPhone String?
+  occupation            String?
+  status                ResidentStatus @default(PROSPECT)
+  notes                 String?
+  createdAt             DateTime       @default(now())
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  property     Property     @relation(fields: [propertyId], references: [id])
+  user         User?
+  stays        Stay[]
+  invoices     Invoice[]
+  payments     Payment[]
+  deposits     DepositEntry[]
+  tickets      Ticket[]
+
+  @@unique([organizationId, phone])
+  @@index([propertyId])
+}
+
+model Stay {
+  id               String     @id @default(cuid())
+  organizationId   String
+  propertyId       String
+  residentId       String
+  bedId            String
+  status           StayStatus
+  startDate        DateTime   @db.Date
+  // Last night of the stay (inclusive). Null while open-ended.
+  endDate          DateTime?  @db.Date
+  monthlyRentPaise Int
+  depositPaise     Int        @default(0)
+  noticeGivenAt    DateTime?
+  expectedExitDate DateTime?  @db.Date
+  endReason        String?
+  // Set when this stay replaced another through a transfer.
+  previousStayId   String?    @unique
+  createdAt        DateTime   @default(now())
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  property     Property     @relation(fields: [propertyId], references: [id])
+  resident     Resident     @relation(fields: [residentId], references: [id])
+  bed          Bed          @relation(fields: [bedId], references: [id])
+  previousStay Stay?        @relation("Transfer", fields: [previousStayId], references: [id])
+  nextStay     Stay?        @relation("Transfer")
+  invoices     Invoice[]
+  settlement   Settlement?
+
+  @@index([residentId])
+  @@index([bedId])
+}
+
+model Invoice {
+  id             String        @id @default(cuid())
+  organizationId String
+  propertyId     String
+  residentId     String
+  stayId         String?
+  number         String
+  // "YYYY-MM" for cycle invoices; null for ad-hoc invoices.
+  period         String?
+  issueDate      DateTime      @db.Date
+  dueDate        DateTime      @db.Date
+  status         InvoiceStatus @default(ISSUED)
+  totalPaise     Int
+  paidPaise      Int           @default(0)
+  voidReason     String?
+  createdById    String?
+  createdAt      DateTime      @default(now())
+
+  organization Organization        @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  property     Property            @relation(fields: [propertyId], references: [id])
+  resident     Resident            @relation(fields: [residentId], references: [id])
+  stay         Stay?               @relation(fields: [stayId], references: [id])
+  lines        InvoiceLine[]
+  allocations  PaymentAllocation[]
+
+  @@unique([organizationId, number])
+  // Re-running a billing cycle can never bill the same stay twice for one month.
+  @@unique([stayId, period])
+  @@index([residentId])
+}
+
+model InvoiceLine {
+  id          String          @id @default(cuid())
+  invoiceId   String
+  kind        InvoiceLineKind
+  description String
+  amountPaise Int
+
+  invoice Invoice @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+}
+
+model Payment {
+  id             String        @id @default(cuid())
+  organizationId String
+  propertyId     String
+  residentId     String
+  receiptNumber  String
+  amountPaise    Int
+  method         PaymentMethod
+  reference      String?
+  note           String?
+  receivedOn     DateTime      @db.Date
+  status         PaymentStatus @default(CONFIRMED)
+  // Client-generated per form submission: a retried submit is a no-op.
+  idempotencyKey String        @unique
+  recordedById   String?
+  reversedReason String?
+  createdAt      DateTime      @default(now())
+
+  organization Organization        @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  property     Property            @relation(fields: [propertyId], references: [id])
+  resident     Resident            @relation(fields: [residentId], references: [id])
+  allocations  PaymentAllocation[]
+
+  @@unique([organizationId, receiptNumber])
+  @@index([residentId])
+}
+
+model PaymentAllocation {
+  id          String @id @default(cuid())
+  paymentId   String
+  invoiceId   String
+  amountPaise Int
+
+  payment Payment @relation(fields: [paymentId], references: [id], onDelete: Cascade)
+  invoice Invoice @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+
+  @@unique([paymentId, invoiceId])
+}
+
+// Security deposits are a liability held for the resident, never revenue.
+model DepositEntry {
+  id             String           @id @default(cuid())
+  organizationId String
+  residentId     String
+  stayId         String?
+  type           DepositEntryType
+  amountPaise    Int
+  method         PaymentMethod?
+  reference      String?
+  note           String?
+  idempotencyKey String?          @unique
+  recordedById   String?
+  createdAt      DateTime         @default(now())
+
+  resident Resident @relation(fields: [residentId], references: [id])
+
+  @@index([residentId])
+}
+
+model Settlement {
+  id                 String           @id @default(cuid())
+  organizationId     String
+  stayId             String           @unique
+  status             SettlementStatus @default(DRAFT)
+  depositHeldPaise   Int
+  deductionsPaise    Int
+  appliedToDuesPaise Int
+  refundPaise        Int
+  preparedById       String
+  approvedById       String?
+  approvedAt         DateTime?
+  refundMethod       PaymentMethod?
+  refundReference    String?
+  completedAt        DateTime?
+  createdAt          DateTime         @default(now())
+
+  stay  Stay             @relation(fields: [stayId], references: [id])
+  items SettlementItem[]
+}
+
+model SettlementItem {
+  id           String @id @default(cuid())
+  settlementId String
+  description  String
+  amountPaise  Int
+
+  settlement Settlement @relation(fields: [settlementId], references: [id], onDelete: Cascade)
+}
+
+model Expense {
+  id             String   @id @default(cuid())
+  organizationId String
+  propertyId     String
+  category       String
+  vendor         String?
+  description    String?
+  amountPaise    Int
+  spentOn        DateTime @db.Date
+  recordedById   String?
+  createdAt      DateTime @default(now())
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  property     Property     @relation(fields: [propertyId], references: [id])
+
+  @@index([propertyId, spentOn])
+}
+
+model Ticket {
+  id             String         @id @default(cuid())
+  organizationId String
+  propertyId     String
+  number         String
+  roomId         String?
+  residentId     String?
+  category       String
+  priority       TicketPriority @default(MEDIUM)
+  title          String
+  description    String
+  status         TicketStatus   @default(OPEN)
+  assigneeId     String?
+  createdById    String
+  resolvedAt     DateTime?
+  createdAt      DateTime       @default(now())
+  updatedAt      DateTime       @updatedAt
+
+  organization Organization  @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  property     Property      @relation(fields: [propertyId], references: [id])
+  room         Room?         @relation(fields: [roomId], references: [id])
+  resident     Resident?     @relation(fields: [residentId], references: [id])
+  assignee     User?         @relation("TicketAssignee", fields: [assigneeId], references: [id])
+  events       TicketEvent[]
+
+  @@unique([organizationId, number])
+  @@index([propertyId, status])
+}
+
+model TicketEvent {
+  id         String        @id @default(cuid())
+  ticketId   String
+  actorId    String
+  actorName  String
+  fromStatus TicketStatus?
+  toStatus   TicketStatus?
+  note       String?
+  createdAt  DateTime      @default(now())
+
+  ticket Ticket @relation(fields: [ticketId], references: [id], onDelete: Cascade)
+}
+
+model Announcement {
+  id             String   @id @default(cuid())
+  organizationId String
+  // Null means every property in the organization.
+  propertyId     String?
+  title          String
+  body           String
+  audience       Audience @default(EVERYONE)
+  pinned         Boolean  @default(false)
+  createdById    String
+  createdAt      DateTime @default(now())
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  property     Property?    @relation(fields: [propertyId], references: [id])
+
+  @@index([organizationId, createdAt])
+}
+
+model Counter {
+  organizationId String
+  key            String
+  value          Int    @default(0)
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@id([organizationId, key])
+}
+
+model AuditLog {
+  id             String   @id @default(cuid())
+  organizationId String
+  actorId        String?
+  actorName      String
+  action         String
+  entityType     String
+  entityId       String?
+  summary        String
+  createdAt      DateTime @default(now())
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId, createdAt])
+}
